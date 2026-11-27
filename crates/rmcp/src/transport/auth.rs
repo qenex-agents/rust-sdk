@@ -1266,6 +1266,8 @@ pub struct AuthorizationManager {
     application_type: Option<String>,
     allow_missing_issuer: bool,
     allow_private_metadata_addresses: bool,
+    /// Scopes the caller asked to send on refresh. `None` omits the parameter.
+    refresh_scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1578,6 +1580,7 @@ impl AuthorizationManager {
             application_type: Some(DEFAULT_APPLICATION_TYPE.to_string()),
             allow_missing_issuer: false,
             allow_private_metadata_addresses: false,
+            refresh_scopes: None,
         };
 
         Ok(manager)
@@ -1586,6 +1589,29 @@ impl AuthorizationManager {
     /// Set the scope upgrade configuration
     pub fn set_scope_upgrade_config(&mut self, config: ScopeUpgradeConfig) {
         self.scope_upgrade_config = config;
+    }
+
+    /// Set the scopes to include on a refresh-token request.
+    ///
+    /// RFC 6749 §6 makes `scope` optional. Refresh omits it unless the caller
+    /// sets one here, so providers that require `scope` on refresh (e.g. Azure
+    /// AD v2) must call this. Earlier releases always sent the granted scopes.
+    ///
+    /// Only scopes from the original grant are sent. If none of the scopes set
+    /// here are in the original grant, refresh fails with
+    /// [`AuthError::TokenRefreshFailed`] instead of omitting `scope`, because
+    /// omitting it would return the full original grant. An empty list omits
+    /// the parameter again.
+    ///
+    /// Use scope values as they appear in the token response, not as
+    /// requested: Azure, for example, expands `.default` into concrete scopes
+    /// and omits `offline_access`, so those requested values never match.
+    pub fn set_refresh_scopes<I, S>(&mut self, scopes: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.refresh_scopes = Some(scopes.into_iter().map(Into::into).collect());
     }
 
     /// Configure whether authorization server metadata discovery tolerates a
@@ -2123,6 +2149,39 @@ impl AuthorizationManager {
         Self::dedup_scopes(scopes)
     }
 
+    /// Scopes to put on a refresh request.
+    ///
+    /// `None` or an empty list omits the parameter. Otherwise only scopes from
+    /// the original grant are kept. When that grant was not recorded, the
+    /// caller-provided scopes are used as-is. Errors when the caller set scopes
+    /// but none of them are in the original grant: omitting `scope` then would
+    /// silently return the full grant instead of the narrower one asked for.
+    fn refresh_request_scopes(
+        explicit: Option<&[String]>,
+        granted: &[String],
+    ) -> Result<Vec<String>, AuthError> {
+        let Some(explicit) = explicit.filter(|scopes| !scopes.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        if granted.is_empty() {
+            return Ok(Self::dedup_scopes(explicit.to_vec()));
+        }
+        let granted_set: HashSet<&str> = granted.iter().map(String::as_str).collect();
+        let kept = Self::dedup_scopes(
+            explicit
+                .iter()
+                .filter(|scope| granted_set.contains(scope.as_str()))
+                .cloned()
+                .collect(),
+        );
+        if kept.is_empty() {
+            return Err(AuthError::TokenRefreshFailed(format!(
+                "none of the refresh scopes {explicit:?} are in the original grant {granted:?}"
+            )));
+        }
+        Ok(kept)
+    }
+
     /// deduplicate scopes preserving first-seen order (SEP-2350: stable for testability)
     fn dedup_scopes(scopes: Vec<String>) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
@@ -2465,8 +2524,10 @@ impl AuthorizationManager {
         self.metadata.as_ref().and_then(|m| m.issuer.clone())
     }
 
-    /// Proactive refresh buffer: refresh tokens this many seconds before they expire
-    /// to avoid races between token retrieval and the actual HTTP request.
+    /// Upper bound on the proactive refresh buffer. A token is refreshed once less
+    /// than `min(REFRESH_BUFFER_SECS, expires_in / 2)` seconds remain, so a
+    /// short-lived token is not refreshed on every call, and an expired token is
+    /// always refreshed.
     const REFRESH_BUFFER_SECS: u64 = 30;
 
     /// Get access token from local credential store.
@@ -2477,6 +2538,18 @@ impl AuthorizationManager {
     /// Transient refresh failures return [`AuthError::TokenRefreshFailed`] so the
     /// caller can retry; other errors are propagated as-is.
     pub async fn get_access_token(&self) -> Result<String, AuthError> {
+        self.get_access_token_with_clock(Self::now_epoch_secs).await
+    }
+
+    #[cfg(test)]
+    async fn get_access_token_at(&self, now_epoch_secs: u64) -> Result<String, AuthError> {
+        self.get_access_token_with_clock(|| now_epoch_secs).await
+    }
+
+    async fn get_access_token_with_clock(
+        &self,
+        now_epoch_secs: impl FnOnce() -> u64 + Send,
+    ) -> Result<String, AuthError> {
         let stored = self.credential_store.load().await?;
         let Some(stored_creds) = stored else {
             return Err(AuthError::AuthorizationRequired);
@@ -2488,10 +2561,12 @@ impl AuthorizationManager {
         if let (Some(expires_in), Some(received_at)) =
             (creds.expires_in(), stored_creds.token_received_at)
         {
-            let elapsed = Self::now_epoch_secs().saturating_sub(received_at);
+            // Loading credentials can take long enough to cross the refresh boundary.
+            let elapsed = now_epoch_secs().saturating_sub(received_at);
             let remaining = expires_in.as_secs().saturating_sub(elapsed);
 
-            if remaining < Self::REFRESH_BUFFER_SECS {
+            let buffer = Self::REFRESH_BUFFER_SECS.min(expires_in.as_secs() / 2);
+            if remaining < buffer.max(1) {
                 tracing::info!(
                     remaining_secs = remaining,
                     "Access token expired or nearly expired, refreshing."
@@ -2561,10 +2636,23 @@ impl AuthorizationManager {
             .exchange_refresh_token(&refresh_token_value)
             // RFC 8707: the resource indicator is required on token requests, including refreshes
             .add_extra_param("resource", self.oauth_resource().await);
-        let requested_scopes = stored_credentials.granted_scopes.clone();
-        for scope in requested_scopes.iter().cloned() {
+        // RFC 6749 §6: `scope` is optional on refresh and must not exceed the
+        // original grant. Omit it unless the caller set scopes explicitly.
+        let granted_scopes = stored_credentials.granted_scopes.clone();
+        let original_grant = granted_scopes.clone();
+        let scopes_to_send =
+            Self::refresh_request_scopes(self.refresh_scopes.as_deref(), &granted_scopes)?;
+        for scope in scopes_to_send.iter().cloned() {
             refresh_request = refresh_request.add_scope(Scope::new(scope));
         }
+        // Omitting `scope` asks for the original grant. Keep that as the
+        // fallback when the token response also omits `scope` (RFC 6749 §5.1).
+        let asked_for_subset = !scopes_to_send.is_empty();
+        let requested_scopes = if scopes_to_send.is_empty() {
+            granted_scopes
+        } else {
+            scopes_to_send
+        };
         let mut token_result = match refresh_request
             .request_async(&OAuth2HttpClient {
                 client: self.http_client.as_ref(),
@@ -2610,11 +2698,22 @@ impl AuthorizationManager {
 
         *self.current_scopes.write().await = granted_scopes.clone();
 
+        // RFC 6749 §6: a refresh never changes the refresh token's scope, even
+        // when the access token comes back narrower. Keep the original grant so
+        // later refreshes can still ask for any of it. An unknown grant (imported
+        // or legacy credentials) stays unknown after a refresh that asked for a
+        // subset, since that response only shows the subset.
+        let stored_grant = if original_grant.is_empty() && !asked_for_subset {
+            granted_scopes
+        } else {
+            original_grant
+        };
+
         let client_id = oauth_client.client_id().to_string();
         let stored = StoredCredentials {
             client_id,
             token_response: Some(token_result.clone()),
-            granted_scopes,
+            granted_scopes: stored_grant,
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.metadata_issuer(),
         };
@@ -2920,11 +3019,11 @@ impl AuthorizationManager {
                 },
             };
 
-            if !Self::is_allowed_metadata_url(
-                &self.base_url,
-                &candidate_url,
-                self.allow_private_metadata_addresses,
-            ) {
+            // A resource at a private address may name its own HTTPS origin as issuer.
+            let allow_private = self.allow_private_metadata_addresses
+                || (candidate_url.scheme() == "https"
+                    && Self::is_same_origin(&self.base_url, &candidate_url));
+            if !Self::is_allowed_metadata_url(&self.base_url, &candidate_url, allow_private) {
                 warn!("rejecting authorization server metadata URL `{candidate_url}`");
                 continue;
             }
@@ -6913,6 +7012,79 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::ula_default_port("https://[fc00::1]:443", "https://[fc00::1]", false, true)]
+    #[case::ula_custom_port("https://[fd00::1]:8443", "https://[fd00::1]:8443", false, true)]
+    #[case::other_host("https://[fd00::1]", "https://[fd00::2]", false, false)]
+    #[case::other_port("https://[fd00::1]", "https://[fd00::1]:8443", false, false)]
+    #[case::other_scheme("https://[fd00::1]", "http://[fd00::1]", false, false)]
+    #[case::named_resource("https://mcp.example.com", "https://[fd00::1]", false, false)]
+    #[case::private_ipv4("https://10.0.0.1", "https://10.0.0.1", false, true)]
+    #[case::cgnat("https://100.64.0.1", "https://100.64.0.1", false, true)]
+    #[case::mapped_ipv4("https://[::ffff:a00:1]", "https://[::ffff:a00:1]", false, true)]
+    #[case::nat64("https://[64:ff9b::a00:1]", "https://[64:ff9b::a00:1]", false, true)]
+    #[case::http_ula("http://[fd00::1]", "http://[fd00::1]", false, false)]
+    #[case::http_private_ipv4("http://10.0.0.1", "http://10.0.0.1", false, false)]
+    #[case::link_local("https://[fe80::1]", "https://[fe80::1]", false, false)]
+    #[case::reserved_ipv4("https://198.18.0.1", "https://198.18.0.1", false, false)]
+    #[case::explicit_opt_in("https://mcp.example.com", "https://[fd00::1]", true, true)]
+    #[tokio::test]
+    async fn private_issuer_discovery(
+        #[case] resource_origin: &str,
+        #[case] candidate: &str,
+        #[case] opt_in: bool,
+        #[case] candidate_allowed: bool,
+    ) {
+        let resource = Url::parse(resource_origin).unwrap().join("/mcp").unwrap();
+        let metadata_url = "https://metadata.example.com/prm";
+        let fallback = "https://auth.example.com";
+        let expected = if candidate_allowed {
+            candidate
+        } else {
+            fallback
+        };
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            challenge_response(&format!(r#"Bearer resource_metadata="{metadata_url}""#)),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": resource.as_str(),
+                    "authorization_servers": [candidate, fallback],
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": expected,
+                    "authorization_endpoint": format!("{expected}/authorize"),
+                    "token_endpoint": format!("{expected}/token"),
+                }),
+            ),
+        ]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            resource.as_str(),
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+        manager.allow_private_metadata_addresses = opt_in;
+
+        let metadata = manager.resolve_metadata().await.unwrap().metadata;
+        assert_eq!(metadata.issuer.as_deref(), Some(expected));
+        assert_eq!(
+            client
+                .requests()
+                .into_iter()
+                .map(|r| r.uri)
+                .collect::<Vec<_>>(),
+            [
+                resource.to_string(),
+                metadata_url.to_string(),
+                format!("{expected}/.well-known/oauth-authorization-server")
+            ],
+        );
+    }
+
     #[tokio::test]
     async fn allows_loopback_authorization_server_when_resource_is_loopback() {
         let challenge = oauth2::http::Response::builder()
@@ -9247,6 +9419,232 @@ mod tests {
         );
     }
 
+    const SHORT_LIVED_NOW: u64 = 1_000_000;
+
+    async fn short_lived_token_manager(expires_in: u64, age_secs: u64) -> AuthorizationManager {
+        let mut manager = manager_with_metadata(None).await;
+        manager.configure_client(test_client_config()).unwrap();
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response("short-lived", Some(expires_in))),
+            granted_scopes: vec![],
+            token_received_at: Some(SHORT_LIVED_NOW - age_secs),
+            issuer: None,
+        };
+        manager.credential_store.save(stored).await.unwrap();
+        manager
+    }
+
+    #[tokio::test]
+    async fn get_access_token_samples_clock_after_credential_load() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct ClockAdvancingStore {
+            credentials: StoredCredentials,
+            clock: Arc<AtomicU64>,
+            after_load: u64,
+        }
+
+        #[async_trait::async_trait]
+        impl CredentialStore for ClockAdvancingStore {
+            async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+                tokio::task::yield_now().await;
+                self.clock.store(self.after_load, Ordering::SeqCst);
+                Ok(Some(self.credentials.clone()))
+            }
+
+            async fn save(&self, _: StoredCredentials) -> Result<(), AuthError> {
+                unreachable!("these credentials have no refresh token")
+            }
+
+            async fn clear(&self) -> Result<(), AuthError> {
+                unreachable!("these credentials have no refresh token")
+            }
+        }
+
+        // Cross both an expiry boundary and the half-lifetime refresh boundary.
+        for (lifetime, age_before_load, age_after_load) in [(1, 0, 1), (2, 1, 2), (20, 10, 11)] {
+            let mut manager = short_lived_token_manager(lifetime, 0).await;
+            let credentials = manager.credential_store.load().await.unwrap().unwrap();
+            let clock = Arc::new(AtomicU64::new(SHORT_LIVED_NOW + age_before_load));
+            manager.set_credential_store(ClockAdvancingStore {
+                credentials,
+                clock: Arc::clone(&clock),
+                after_load: SHORT_LIVED_NOW + age_after_load,
+            });
+
+            let result = manager
+                .get_access_token_with_clock(|| clock.load(Ordering::SeqCst))
+                .await;
+            assert!(
+                matches!(result, Err(AuthError::AuthorizationRequired)),
+                "lifetime={lifetime}, age before={age_before_load}, age after={age_after_load}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_access_token_returns_short_lived_token_without_refreshing() {
+        let manager = short_lived_token_manager(20, 0).await;
+        assert_eq!(
+            manager.get_access_token_at(SHORT_LIVED_NOW).await.unwrap(),
+            "short-lived"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_access_token_requires_reauth_when_short_lived_token_expired() {
+        let manager = short_lived_token_manager(20, 25).await;
+        let err = manager
+            .get_access_token_at(SHORT_LIVED_NOW)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::AuthorizationRequired),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_access_token_requires_reauth_when_one_second_token_expired() {
+        let manager = short_lived_token_manager(1, 5).await;
+        let err = manager
+            .get_access_token_at(SHORT_LIVED_NOW)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::AuthorizationRequired),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_access_token_requires_reauth_when_short_lived_token_inside_half_lifetime_buffer() {
+        let manager = short_lived_token_manager(20, 11).await;
+        let err = manager
+            .get_access_token_at(SHORT_LIVED_NOW)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::AuthorizationRequired),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_access_token_returns_short_lived_token_at_half_lifetime_boundary() {
+        let manager = short_lived_token_manager(20, 10).await;
+        assert_eq!(
+            manager.get_access_token_at(SHORT_LIVED_NOW).await.unwrap(),
+            "short-lived"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_access_token_two_second_token_valid_until_lifetime_elapses() {
+        for age in [0, 1] {
+            let manager = short_lived_token_manager(2, age).await;
+            assert_eq!(
+                manager.get_access_token_at(SHORT_LIVED_NOW).await.unwrap(),
+                "short-lived"
+            );
+        }
+        let manager = short_lived_token_manager(2, 2).await;
+        let err = manager
+            .get_access_token_at(SHORT_LIVED_NOW)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::AuthorizationRequired),
+            "got: {err:?}"
+        );
+    }
+
+    async fn manager_with_counting_refresh_endpoint(
+        issued_expires_in: u64,
+        stored_expires_in: u64,
+        stored_age_secs: u64,
+    ) -> (
+        AuthorizationManager,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{Router, body::Body, http::Response, routing::post};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                let hits = Arc::clone(&handler_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "access_token": "new-token",
+                                "token_type": "Bearer",
+                                "expires_in": issued_expires_in,
+                                "refresh_token": "new-refresh-token",
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("http://{addr}/authorize"),
+            token_endpoint: format!("http://{addr}/token"),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+        let mut stored_token = make_token_response("old-token", Some(stored_expires_in));
+        stored_token.set_refresh_token(Some(oauth2::RefreshToken::new(
+            "my-refresh-token".to_string(),
+        )));
+        manager
+            .credential_store
+            .save(StoredCredentials {
+                client_id: "my-client".to_string(),
+                token_response: Some(stored_token),
+                granted_scopes: vec![],
+                token_received_at: Some(AuthorizationManager::now_epoch_secs() - stored_age_secs),
+                issuer: None,
+            })
+            .await
+            .unwrap();
+        (manager, hits)
+    }
+
+    #[tokio::test]
+    async fn get_access_token_refreshes_once_for_short_lived_tokens() {
+        let (manager, hits) = manager_with_counting_refresh_endpoint(20, 20, 25).await;
+
+        assert_eq!(manager.get_access_token().await.unwrap(), "new-token");
+        assert_eq!(manager.get_access_token().await.unwrap(), "new-token");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn get_access_token_refreshes_expired_one_second_token() {
+        let (manager, hits) = manager_with_counting_refresh_endpoint(1, 1, 5).await;
+
+        assert_eq!(manager.get_access_token().await.unwrap(), "new-token");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn get_access_token_propagates_internal_errors() {
         let manager = AuthorizationManager::new("http://localhost").await.unwrap();
@@ -9975,6 +10373,15 @@ mod tests {
     }
 
     async fn start_token_server() -> (String, Arc<std::sync::Mutex<Option<String>>>) {
+        start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600}"#,
+        )
+        .await
+    }
+
+    async fn start_token_server_with_body(
+        response_body: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Option<String>>>) {
         use axum::{Router, body::Body, http::Response, routing::post};
         let captured: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         let captured_clone = Arc::clone(&captured);
@@ -9984,14 +10391,11 @@ mod tests {
             post(move |body: axum::body::Bytes| {
                 let cap = Arc::clone(&captured_clone);
                 async move {
-                    *cap.lock().unwrap() =
-                        Some(String::from_utf8(body.to_vec()).unwrap());
+                    *cap.lock().unwrap() = Some(String::from_utf8(body.to_vec()).unwrap());
                     Response::builder()
                         .status(200)
                         .header("content-type", "application/json")
-                        .body(Body::from(
-                            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600}"#,
-                        ))
+                        .body(Body::from(response_body))
                         .unwrap()
                 }
             }),
@@ -10015,6 +10419,7 @@ mod tests {
         }))
         .await;
         manager.configure_client(test_client_config()).unwrap();
+        manager.set_refresh_scopes(["read", "write"]);
 
         let stored = StoredCredentials {
             client_id: "my-client".to_string(),
@@ -10091,6 +10496,7 @@ mod tests {
         }))
         .await;
         manager.configure_client(test_client_config()).unwrap();
+        manager.set_refresh_scopes(["read"]);
 
         let stored = StoredCredentials {
             client_id: "my-client".to_string(),
@@ -10130,6 +10536,7 @@ mod tests {
         }))
         .await;
         manager.configure_client(test_client_config()).unwrap();
+        manager.set_refresh_scopes(["read", "offline_access"]);
 
         let stored = StoredCredentials {
             client_id: "my-client".to_string(),
@@ -10191,6 +10598,173 @@ mod tests {
             !params.contains_key("scope"),
             "scope should be absent when granted_scopes is empty, body: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_token_omits_scope_unless_caller_sets_one() {
+        let (base_url, captured) = start_token_server().await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+
+        // The token response recorded these scopes. That must not put `scope`
+        // on the refresh by itself: Salesforce rejects the parameter, and
+        // RFC 6749 §6 says omitting it keeps the original grant.
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["mcp_api".to_string(), "refresh_token".to_string()],
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: None,
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+
+        let body = captured.lock().unwrap().take().unwrap();
+        let params: std::collections::HashMap<_, _> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert!(
+            !params.contains_key("scope"),
+            "scope should be absent when the caller did not set one, body: {body}"
+        );
+    }
+
+    async fn manager_with_grant(base_url: &str, grant: &[&str]) -> AuthorizationManager {
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: grant.iter().map(|s| s.to_string()).collect(),
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: None,
+        };
+        manager.credential_store.save(stored).await.unwrap();
+        manager
+    }
+
+    #[tokio::test]
+    async fn refresh_fails_when_no_refresh_scope_is_in_the_grant() {
+        let (base_url, captured) = start_token_server().await;
+        let mut manager = manager_with_grant(&base_url, &["read", "write"]).await;
+        manager.set_refresh_scopes(["admin"]);
+
+        let err = manager.refresh_token().await.unwrap_err();
+        assert!(
+            matches!(err, AuthError::TokenRefreshFailed(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            captured.lock().unwrap().is_none(),
+            "no refresh request should be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_narrowed_refresh_keeps_original_grant() {
+        let (base_url, _captured) = start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600,"scope":"read"}"#,
+        )
+        .await;
+        let manager = manager_with_grant(&base_url, &["read", "write"]).await;
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.granted_scopes,
+            vec!["read".to_string(), "write".to_string()]
+        );
+        assert_eq!(
+            *manager.current_scopes.read().await,
+            vec!["read".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn subset_refresh_keeps_unknown_grant_unknown() {
+        let (base_url, _captured) = start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600,"scope":"read"}"#,
+        )
+        .await;
+        let mut manager = manager_with_grant(&base_url, &[]).await;
+        manager.set_refresh_scopes(["read"]);
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert!(
+            saved.granted_scopes.is_empty(),
+            "{:?}",
+            saved.granted_scopes
+        );
+
+        // a later refresh for a different scope is still sent, not rejected locally
+        manager.set_refresh_scopes(["write"]);
+        manager.refresh_token().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn narrowed_refresh_keeps_original_grant() {
+        let (base_url, captured) = start_token_server().await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+        manager.set_refresh_scopes(["read"]);
+
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["read".to_string(), "write".to_string()],
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: None,
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+        captured.lock().unwrap().take();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.granted_scopes,
+            vec!["read".to_string(), "write".to_string()],
+            "a narrowed refresh must not shrink the stored grant"
+        );
+
+        // A later refresh can still ask for the full grant.
+        manager.set_refresh_scopes(["read", "write"]);
+        manager.refresh_token().await.unwrap();
+        let body = captured.lock().unwrap().take().unwrap();
+        let params: std::collections::HashMap<_, _> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(params.get("scope").map(String::as_str), Some("read write"));
     }
 
     #[tokio::test]

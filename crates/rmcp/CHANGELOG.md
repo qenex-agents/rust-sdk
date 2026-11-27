@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.12.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.11.0...rmcp-v3.12.0) - 2026-11-26
+
+### Added
+
+- *(deps)* make chrono optional behind a default feature ([#1474](https://github.com/modelcontextprotocol/rust-sdk/pull/1474))
+
+### Fixed
+
+- *(client)* cap list_all_* pagination like the MRTR round cap ([#1457](https://github.com/modelcontextprotocol/rust-sdk/pull/1457))
+- *(model)* keep typed results for numeric cache TTLs ([#1493](https://github.com/modelcontextprotocol/rust-sdk/pull/1493))
+- *(transport)* retain completed request-wise SSE cache for resume ([#1487](https://github.com/modelcontextprotocol/rust-sdk/pull/1487))
+- *(client)* treat a 404 on an SSE resume GET as session expired ([#1477](https://github.com/modelcontextprotocol/rust-sdk/pull/1477))
+- *(macros)* keep doc comment descriptions when other attributes follow ([#1485](https://github.com/modelcontextprotocol/rust-sdk/pull/1485))
+- *(model)* keep unknown capability fields on ServerCapabilities and ClientCapabilities ([#1468](https://github.com/modelcontextprotocol/rust-sdk/pull/1468))
+- *(auth)* accept same-origin issuers at any address ([#1467](https://github.com/modelcontextprotocol/rust-sdk/pull/1467))
+- *(transport)* answer malformed Streamable HTTP bodies with 400 ([#1464](https://github.com/modelcontextprotocol/rust-sdk/pull/1464))
+- *(server)* omit cache hints for legacy peers ([#1470](https://github.com/modelcontextprotocol/rust-sdk/pull/1470))
+- *(client)* ignore late discovery replies after legacy fallback ([#1436](https://github.com/modelcontextprotocol/rust-sdk/pull/1436))
+
+## [3.11.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.10.0...rmcp-v3.11.0) - 2026-11-17
+
+### Added
+
+- *(client)* merge cache hints across list pages ([#1429](https://github.com/modelcontextprotocol/rust-sdk/pull/1429))
+
+### Fixed
+
+- *(auth)* avoid refreshing short-lived access tokens on every call ([#1450](https://github.com/modelcontextprotocol/rust-sdk/pull/1450))
+- *(service)* expose auth challenge on ServiceError::TransportSend ([#1462](https://github.com/modelcontextprotocol/rust-sdk/pull/1462))
+- *(auth)* omit scope on refresh unless caller sets one ([#1433](https://github.com/modelcontextprotocol/rust-sdk/pull/1433))
+- *(auth)* allow same-origin IPv6 ULA issuers ([#1393](https://github.com/modelcontextprotocol/rust-sdk/pull/1393))
+- *(client)* accept tool results without content ([#1434](https://github.com/modelcontextprotocol/rust-sdk/pull/1434))
+- *(client)* keep private scope when merging pages ([#1463](https://github.com/modelcontextprotocol/rust-sdk/pull/1463))
+- *(transport)* match unix-socket media types case-insensitively ([#1453](https://github.com/modelcontextprotocol/rust-sdk/pull/1453))
+- *(server)* omit non-object tool output for legacy peers ([#1340](https://github.com/modelcontextprotocol/rust-sdk/pull/1340))
+- reject unadvertised capability methods by default ([#1446](https://github.com/modelcontextprotocol/rust-sdk/pull/1446))
+- *(skills)* harden URI keys and catalog reads ([#1452](https://github.com/modelcontextprotocol/rust-sdk/pull/1452))
+- *(server)* send skill text with NUL bytes as a blob ([#1439](https://github.com/modelcontextprotocol/rust-sdk/pull/1439))
+- *(model)* validate elicitation enum defaults against min/max items in any setter order ([#1455](https://github.com/modelcontextprotocol/rust-sdk/pull/1455))
+- *(transport)* bound buffered Streamable HTTP responses ([#1246](https://github.com/modelcontextprotocol/rust-sdk/pull/1246))
+- *(transport)* accept any 2xx reply for notification-only POSTs ([#1424](https://github.com/modelcontextprotocol/rust-sdk/pull/1424))
+- *(skills)* validate percent-encoded skill names ([#1431](https://github.com/modelcontextprotocol/rust-sdk/pull/1431))
+- *(skills)* prevent symlink swaps during catalog loads ([#1438](https://github.com/modelcontextprotocol/rust-sdk/pull/1438))
+- *(transport)* match reqwest response media types exactly ([#1390](https://github.com/modelcontextprotocol/rust-sdk/pull/1390))
+
+### Other
+
+- add polymarket-agent and tokio-prompt-orchestrator to built with rmcp list ([#1459](https://github.com/modelcontextprotocol/rust-sdk/pull/1459))
+
 ## [3.10.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.9.0...rmcp-v3.10.0) - 2026-11-12
 
 ### Added

@@ -45,7 +45,7 @@ async fn spawn_handler<S: ServerHandler + Clone>(
     let service: StreamableHttpService<S, LocalSessionManager> =
         StreamableHttpService::new(move || Ok(handler.clone()), session_manager, config);
 
-    let router = axum::Router::new().nest_service("/mcp", service);
+    let router = axum::Router::new().route_service("/mcp", service);
     let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp_listener.local_addr().unwrap();
 
@@ -291,6 +291,39 @@ async fn stateful_rejected_initial_posts_do_not_create_sessions() -> anyhow::Res
 
     ct.cancel();
     Ok(())
+}
+
+async fn assert_malformed_body_is_parse_error(client: &reqwest::Client, url: &str) {
+    let response = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body("{")
+        .send()
+        .await
+        .expect("send malformed body");
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let body: Value = response.json().await.expect("JSON-RPC error body");
+    assert_eq!(body["error"]["code"], -32700);
+    assert!(body.get("id").is_none());
+}
+
+#[tokio::test]
+async fn stateless_malformed_body_is_bad_request() {
+    let (client, url, ct) = spawn_server(stateless_json_config()).await;
+    assert_malformed_body_is_parse_error(&client, &url).await;
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn stateful_malformed_body_is_bad_request() {
+    let session_manager = Arc::new(LocalSessionManager::default());
+    let (client, url, ct) =
+        spawn_server_with_manager(stateful_config(), session_manager.clone()).await;
+    assert_malformed_body_is_parse_error(&client, &url).await;
+    assert_eq!(session_manager.sessions.read().await.len(), 0);
+    ct.cancel();
 }
 
 /// The `initialize` handshake exists only in the revisions before `2026-07-28`,
@@ -595,7 +628,7 @@ async fn spawn_counting(
     let service: StreamableHttpService<CountingServer, LocalSessionManager> =
         StreamableHttpService::new(move || Ok(server.clone()), Default::default(), config);
 
-    let router = axum::Router::new().nest_service("/mcp", service);
+    let router = axum::Router::new().route_service("/mcp", service);
     let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp_listener.local_addr().unwrap();
 

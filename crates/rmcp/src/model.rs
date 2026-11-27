@@ -1484,6 +1484,7 @@ pub struct DiscoverResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     /// How long clients may consider this response fresh, in milliseconds.
+    #[serde(deserialize_with = "deserialize_required_ttl_ms")]
     pub ttl_ms: u64,
     /// Whether the cached result may be shared across authorization contexts.
     pub cache_scope: CacheScope,
@@ -1857,17 +1858,32 @@ pub enum CacheScope {
     Private,
 }
 
-/// Normalize a `ttlMs` value during deserialization.
-///
-/// Per SEP-2549, `ttlMs` MUST be `>= 0`; if a server returns a negative value,
-/// clients SHOULD treat it as `0` (immediately stale). This tolerates that case
-/// rather than erroring, while still accepting an absent field as `None`.
+/// Truncate fractional milliseconds. Negative (SEP-2549) or out-of-range
+/// hints make the result immediately stale without discarding it.
+fn cache_ttl_ms(number: serde_json::Number) -> u64 {
+    if let Some(ms) = number.as_u64() {
+        return ms;
+    }
+    // u64::MAX rounds up to 2^64 as f64, so the upper bound is exclusive.
+    match number.as_f64() {
+        Some(ms) if (0.0..u64::MAX as f64).contains(&ms) => ms as u64,
+        _ => 0,
+    }
+}
+
+fn deserialize_required_ttl_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Number::deserialize(deserializer).map(cache_ttl_ms)
+}
+
 fn deserialize_ttl_ms<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<i64>::deserialize(deserializer)?;
-    Ok(value.map(|ttl_ms| ttl_ms.max(0) as u64))
+    let value = Option::<serde_json::Number>::deserialize(deserializer)?;
+    Ok(value.map(cache_ttl_ms))
 }
 
 /// Normalize a `cacheScope` value during deserialization.
@@ -1891,9 +1907,20 @@ where
     }
 }
 
+/// One page of a paginated list result.
+#[cfg(feature = "client")]
+pub(crate) trait PaginatedResult {
+    type Item;
+
+    fn ttl_ms(&self) -> Option<u64>;
+    fn cache_scope(&self) -> Option<CacheScope>;
+    /// Splits the page into its items and the cursor for the next page.
+    fn into_page(self) -> (Vec<Self::Item>, Option<Cursor>);
+}
+
 macro_rules! paginated_result {
     ($t:ident {
-        $i_item: ident: $t_item: ty
+        $i_item: ident: Vec<$t_item: ty>
     }) => {
         #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
         #[serde(rename_all = "camelCase")]
@@ -1934,7 +1961,7 @@ macro_rules! paginated_result {
                 skip_serializing_if = "Option::is_none"
             )]
             pub cache_scope: Option<CacheScope>,
-            pub $i_item: $t_item,
+            pub $i_item: Vec<$t_item>,
         }
 
         impl Default for $t {
@@ -1943,8 +1970,25 @@ macro_rules! paginated_result {
             }
         }
 
+        #[cfg(feature = "client")]
+        impl PaginatedResult for $t {
+            type Item = $t_item;
+
+            fn ttl_ms(&self) -> Option<u64> {
+                self.ttl_ms
+            }
+
+            fn cache_scope(&self) -> Option<CacheScope> {
+                self.cache_scope
+            }
+
+            fn into_page(self) -> (Vec<$t_item>, Option<Cursor>) {
+                (self.$i_item, self.next_cursor)
+            }
+        }
+
         impl $t {
-            pub fn with_all_items(items: $t_item) -> Self {
+            pub fn with_all_items(items: Vec<$t_item>) -> Self {
                 Self {
                     result_type: Some(ResultType::COMPLETE),
                     meta: None,
@@ -4391,6 +4435,14 @@ impl CallToolResult {
     }
 }
 
+/// Default page cap for the `list_all_*` client helpers.
+///
+/// A server may keep returning `nextCursor` forever (the spec forbids the client
+/// from interpreting the cursor value, and `""` is a valid cursor), so an
+/// unbounded walk is a memory/latency hole. The value matches the TypeScript
+/// SDK's `listMaxPages` default of 64.
+pub const DEFAULT_LIST_ALL_MAX_PAGES: usize = 64;
+
 const_string!(ListToolsRequestMethod = "tools/list");
 /// Request to list all available tools from a server
 pub type ListToolsRequest = RequestOptionalParam<ListToolsRequestMethod, PaginatedRequestParams>;
@@ -5082,6 +5134,96 @@ impl ServerResult {
         result_type.take_if(|result_type| result_type.is_complete());
     }
 
+    /// Drop the SEP-2549 caching hints so the result keeps the wire shape
+    /// that predates protocol version `2026-07-28`.
+    ///
+    /// `ttlMs` and `cacheScope` did not exist before that version, so the
+    /// server handler calls this before responding to a peer that negotiated
+    /// an older one, even when the handler set them explicitly. Unlike
+    /// [`Self::fill_missing_cache_hints`], it ignores `resultType`, because
+    /// an older peer has no use for the hints on any result.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rmcp::model::{CacheScope, ListToolsResult, ServerResult};
+    ///
+    /// let page = ListToolsResult {
+    ///     ttl_ms: Some(60_000),
+    ///     cache_scope: Some(CacheScope::Public),
+    ///     ..Default::default()
+    /// };
+    ///
+    /// let mut result = ServerResult::ListToolsResult(page);
+    /// result.strip_cache_hints_for_legacy_peer();
+    ///
+    /// let json = serde_json::to_value(&result).unwrap();
+    /// assert!(json.get("ttlMs").is_none());
+    /// assert!(json.get("cacheScope").is_none());
+    /// ```
+    pub fn strip_cache_hints_for_legacy_peer(&mut self) {
+        if let Some((_, ttl_ms, cache_scope)) = self.cache_hints_mut() {
+            *ttl_ms = None;
+            *cache_scope = None;
+        }
+    }
+
+    /// Drop a non-object tool `outputSchema` or `structuredContent` so the
+    /// result keeps the wire shape that predates protocol version `2026-07-28`.
+    ///
+    /// SEP-2106 lets tools on `2026-07-28` declare any JSON Schema as their
+    /// output and return any JSON value as structured content. Older versions
+    /// require both to be objects, so the server handler calls this before
+    /// responding to a peer that negotiated one of them.
+    ///
+    /// A tool's `outputSchema` is dropped when its root `type` is not the
+    /// string `"object"`, including `oneOf`/`anyOf`/`$ref` roots.
+    /// `structuredContent` is dropped when it is not a JSON object. Unless the
+    /// first content block is text holding the same JSON value, the dropped
+    /// value is added as the first block, where [`CallToolResult::into_typed`]
+    /// reads it, so the peer still gets the result.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rmcp::model::{CallToolResult, ServerResult};
+    /// use serde_json::json;
+    ///
+    /// let names = CallToolResult::structured(json!(["a", "b"]));
+    /// let mut result = ServerResult::CallToolResult(names);
+    /// result.strip_non_object_output_for_legacy_peer();
+    ///
+    /// let json = serde_json::to_value(&result).unwrap();
+    /// assert!(json.get("structuredContent").is_none());
+    /// assert_eq!(json["content"][0]["text"], r#"["a","b"]"#);
+    /// ```
+    pub fn strip_non_object_output_for_legacy_peer(&mut self) {
+        match self {
+            ServerResult::ListToolsResult(r) => {
+                for tool in &mut r.tools {
+                    tool.output_schema.take_if(|schema| {
+                        schema.get("type").and_then(Value::as_str) != Some("object")
+                    });
+                }
+            }
+            ServerResult::CallToolResult(r) => {
+                if let Some(value) = r.structured_content.take_if(|value| !value.is_object()) {
+                    let in_content = r
+                        .content
+                        .first()
+                        .and_then(ContentBlock::as_text)
+                        .is_some_and(|text| {
+                            serde_json::from_str::<Value>(&text.text).is_ok_and(|v| v == value)
+                        });
+                    if !in_content {
+                        r.content.insert(0, ContentBlock::text(value.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Fill in the SEP-2549 caching hints a cacheable result is missing.
     ///
     /// Protocol version `2026-07-28` requires `ttlMs` and `cacheScope` on every
@@ -5110,25 +5252,8 @@ impl ServerResult {
     /// assert_eq!(result.cache_scope, Some(CacheScope::Private));
     /// ```
     pub fn fill_missing_cache_hints(&mut self) {
-        let (result_type, ttl_ms, cache_scope) = match self {
-            ServerResult::ListToolsResult(r) => (&r.result_type, &mut r.ttl_ms, &mut r.cache_scope),
-            ServerResult::ListPromptsResult(r) => {
-                (&r.result_type, &mut r.ttl_ms, &mut r.cache_scope)
-            }
-            ServerResult::ListResourcesResult(r) => {
-                (&r.result_type, &mut r.ttl_ms, &mut r.cache_scope)
-            }
-            ServerResult::ListResourceTemplatesResult(r) => {
-                (&r.result_type, &mut r.ttl_ms, &mut r.cache_scope)
-            }
-            ServerResult::ReadResourceResult(r) => {
-                (&r.result_type, &mut r.ttl_ms, &mut r.cache_scope)
-            }
-            ServerResult::ListSkillsResult(r) => {
-                (&r.result_type, &mut r.ttl_ms, &mut r.cache_scope)
-            }
-            ServerResult::GetSkillResult(r) => (&r.result_type, &mut r.ttl_ms, &mut r.cache_scope),
-            _ => return,
+        let Some((result_type, ttl_ms, cache_scope)) = self.cache_hints_mut() else {
+            return;
         };
         // Only complete results are cacheable; the spec treats an absent
         // `resultType` as complete.
@@ -5137,6 +5262,31 @@ impl ServerResult {
         }
         ttl_ms.get_or_insert(0);
         cache_scope.get_or_insert(CacheScope::Private);
+    }
+
+    /// The `resultType` and SEP-2549 caching hints of a cacheable result.
+    fn cache_hints_mut(
+        &mut self,
+    ) -> Option<(
+        &Option<ResultType>,
+        &mut Option<u64>,
+        &mut Option<CacheScope>,
+    )> {
+        macro_rules! fields {
+            ($r:ident) => {
+                Some((&$r.result_type, &mut $r.ttl_ms, &mut $r.cache_scope))
+            };
+        }
+        match self {
+            ServerResult::ListToolsResult(r) => fields!(r),
+            ServerResult::ListPromptsResult(r) => fields!(r),
+            ServerResult::ListResourcesResult(r) => fields!(r),
+            ServerResult::ListResourceTemplatesResult(r) => fields!(r),
+            ServerResult::ReadResourceResult(r) => fields!(r),
+            ServerResult::ListSkillsResult(r) => fields!(r),
+            ServerResult::GetSkillResult(r) => fields!(r),
+            _ => None,
+        }
     }
 }
 
@@ -6280,6 +6430,165 @@ mod tests {
             matches!(result, Ok(JsonRpcMessage::Notification(_))),
             "Expected Ok(Notification), got: {:?}",
             result
+        );
+    }
+
+    fn tool_with_output_schema(name: &'static str, schema: Value) -> Tool {
+        let Value::Object(schema) = schema else {
+            panic!("output schema should be a JSON object");
+        };
+        Tool::new(name, "", JsonObject::new()).with_raw_output_schema(Arc::new(schema))
+    }
+
+    #[test]
+    fn strip_non_object_output_drops_schemas_without_an_object_root() {
+        let object = json!({
+            "type": "object",
+            "properties": { "sum": { "type": "integer" } },
+            "required": ["sum"]
+        });
+        // `oneOf` and `anyOf` + `$ref` roots are what schemars emits for an
+        // internally tagged enum and for `Option<S>`.
+        let mut result = ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![
+            tool_with_output_schema("array", json!({ "type": "array", "items": {} })),
+            tool_with_output_schema(
+                "tagged_enum",
+                json!({
+                    "oneOf": [
+                        { "type": "object", "properties": { "kind": { "const": "A" } } },
+                        { "type": "object", "properties": { "kind": { "const": "B" } } }
+                    ]
+                }),
+            ),
+            tool_with_output_schema(
+                "optional",
+                json!({
+                    "$defs": { "S": object.clone() },
+                    "anyOf": [{ "$ref": "#/$defs/S" }, { "type": "null" }]
+                }),
+            ),
+            tool_with_output_schema("object", object.clone()),
+        ]));
+        result.strip_non_object_output_for_legacy_peer();
+
+        let ServerResult::ListToolsResult(result) = result else {
+            unreachable!()
+        };
+        let schemas: Vec<_> = result
+            .tools
+            .iter()
+            .map(|tool| {
+                let schema = tool.output_schema.as_deref().cloned().map(Value::Object);
+                (tool.name.as_ref(), schema)
+            })
+            .collect();
+        assert_eq!(
+            schemas,
+            vec![
+                ("array", None),
+                ("tagged_enum", None),
+                ("optional", None),
+                ("object", Some(object)),
+            ]
+        );
+    }
+
+    #[test]
+    fn strip_non_object_output_moves_value_into_empty_content() {
+        let mut result = ServerResult::CallToolResult(CallToolResult {
+            structured_content: Some(json!(["a", "b"])),
+            ..Default::default()
+        });
+        result.strip_non_object_output_for_legacy_peer();
+
+        let ServerResult::CallToolResult(result) = result else {
+            unreachable!()
+        };
+        assert_eq!(result.structured_content, None);
+        assert_eq!(
+            serde_json::to_value(&result.content).expect("serialize content"),
+            json!([{ "type": "text", "text": r#"["a","b"]"# }])
+        );
+    }
+
+    #[test]
+    fn strip_non_object_output_puts_the_value_first_when_no_block_holds_it() {
+        let mut result = ServerResult::CallToolResult(CallToolResult {
+            content: vec![ContentBlock::text("Found 2 names")],
+            structured_content: Some(json!(["a", "b"])),
+            ..Default::default()
+        });
+        result.strip_non_object_output_for_legacy_peer();
+
+        let ServerResult::CallToolResult(result) = result else {
+            unreachable!()
+        };
+        assert_eq!(result.structured_content, None);
+        assert_eq!(
+            serde_json::to_value(&result.content).expect("serialize content"),
+            json!([
+                { "type": "text", "text": r#"["a","b"]"# },
+                { "type": "text", "text": "Found 2 names" }
+            ])
+        );
+        assert_eq!(
+            result.into_typed::<Vec<String>>().expect("decode"),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn strip_non_object_output_keeps_a_first_block_with_the_same_value() {
+        let content = vec![
+            ContentBlock::text("[\n  1,\n  2\n]"),
+            ContentBlock::text("Found 2 numbers"),
+        ];
+        let mut result = ServerResult::CallToolResult(CallToolResult {
+            content: content.clone(),
+            structured_content: Some(json!([1, 2])),
+            ..Default::default()
+        });
+        result.strip_non_object_output_for_legacy_peer();
+
+        let ServerResult::CallToolResult(result) = result else {
+            unreachable!()
+        };
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.content, content);
+    }
+
+    #[test]
+    fn strip_non_object_output_adds_the_value_when_only_a_later_block_holds_it() {
+        let mut result = ServerResult::CallToolResult(CallToolResult {
+            content: vec![
+                ContentBlock::text("Found 2 numbers"),
+                ContentBlock::text("[1,2]"),
+            ],
+            structured_content: Some(json!([1, 2])),
+            ..Default::default()
+        });
+        result.strip_non_object_output_for_legacy_peer();
+
+        let ServerResult::CallToolResult(result) = result else {
+            unreachable!()
+        };
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.content.len(), 3);
+        assert_eq!(result.into_typed::<Vec<u32>>().expect("decode"), [1, 2]);
+    }
+
+    #[test]
+    fn strip_non_object_output_keeps_an_existing_text_block() {
+        let mut result = ServerResult::CallToolResult(CallToolResult::structured(json!([1, 2])));
+        result.strip_non_object_output_for_legacy_peer();
+
+        let ServerResult::CallToolResult(result) = result else {
+            unreachable!()
+        };
+        assert_eq!(result.structured_content, None);
+        assert_eq!(
+            serde_json::to_value(&result.content).expect("serialize content"),
+            json!([{ "type": "text", "text": "[1,2]" }])
         );
     }
 }

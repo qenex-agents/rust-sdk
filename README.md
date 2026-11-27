@@ -1479,6 +1479,12 @@ let tools = peer.list_tools(None).await?;     // served from cache while fresh
 let res   = peer.read_resource(params).await?; // cached per-URI
 ```
 
+A cached response reports the `ttlMs` left on its entry, not the server's
+original value, and a stale entry served after a failed re-fetch reports `0`.
+To keep the hints when following every page, use the `list_all_*_with_cache_hint`
+methods, which return a `MergedList` with the earliest `ttl_ms` and the strictest
+`cache_scope` across pages.
+
 Tune or disable it per connection via the `Peer`:
 
 ```rust, ignore
@@ -1601,7 +1607,8 @@ let service = StreamableHttpService::new(
 );
 
 // `StreamableHttpService` is a Tower service — mount it on any router.
-let router = axum::Router::new().nest_service("/mcp", service);
+// Streamable HTTP uses one endpoint URL, so route only that exact path.
+let router = axum::Router::new().route_service("/mcp", service);
 ```
 
 > Because there is no per-session state, the `service_factory` runs per request.
@@ -1738,12 +1745,17 @@ This is a supported-surface decision, not a missing feature: every transport
 
 List operations (`tools/list`, `prompts/list`, `resources/list`,
 `resources/templates/list`) are paginated via a `next_cursor`. The `list_all_*`
-helpers walk every page for you:
+helpers walk every page for you, but never more than 64 pages
+(`rmcp::model::DEFAULT_LIST_ALL_MAX_PAGES`, matching the TypeScript SDK's
+`listMaxPages`): a server that keeps returning a cursor is answered with
+`ServiceError::ListPaginationExceeded` instead of being followed forever. Use the
+`*_with_max_pages` variants when a catalog provably needs a bigger walk, and
+treat the error as "raise the cap or page manually" rather than "no results".
 
 ```rust,ignore
-// Fetches all pages transparently.
+// Fetches up to 64 pages transparently; bumps the cap for larger catalogs.
 let tools     = client.list_all_tools().await?;
-let prompts   = client.list_all_prompts().await?;
+let prompts   = client.list_all_prompts_with_max_pages(500).await?;
 let resources = client.list_all_resources().await?;
 ```
 
@@ -1891,6 +1903,8 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 - [systemprompt-template](https://github.com/systempromptio/systemprompt-template) - Single-binary Rust runtime providing MCP governance — authentication, authorisation, rate-limiting, audit trails, and cost tracking for AI agents. Self-hosted, air-gap capable, 3,300+ req/s with sub-5ms governance overhead
 - [jilebi-mcp](https://github.com/datron/jilebi) - an extensible MCP server through plugins in Javascript with a secure permissions model
 - [Voltip](https://github.com/sunerpy/voltip) - Push-to-talk dictation app whose local MCP server (Streamable HTTP, token-protected) lets coding agents read its dictionary, rules and correction history, and add dictionary entries the user approves
+- [polymarket-agent](https://github.com/Mattbusel/polymarket-agent) - Polymarket CLI and stdio MCP server that lets agents search markets, read order books and prices, and place, list or cancel CLOB orders (dry-run supported)
+- [tokio-prompt-orchestrator](https://github.com/Mattbusel/tokio-prompt-orchestrator) - LLM proxy with request deduplication, circuit breakers and a spend cap, whose stdio MCP server lets agents run inference, batch prompts, inspect pipeline health and the dead-letter queue, and reconfigure workers
 
 ## Development
 

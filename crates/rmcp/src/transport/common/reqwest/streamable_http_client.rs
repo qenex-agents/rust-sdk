@@ -12,7 +12,7 @@ use crate::{
     model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage},
     transport::{
         common::{
-            client_side_http::{read_bounded_body, read_truncated_body},
+            client_side_http::{media_type_is, read_bounded_body, read_truncated_body},
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
                 EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
@@ -79,19 +79,6 @@ fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {
     }
 }
 
-// Match the complete media-type essence; parameters do not change its type.
-fn media_type_is(value: &[u8], expected: &str) -> bool {
-    value
-        .split(|byte| *byte == b';')
-        .next()
-        .and_then(|essence| std::str::from_utf8(essence).ok())
-        .is_some_and(|essence| {
-            essence
-                .trim_matches([' ', '\t'])
-                .eq_ignore_ascii_case(expected)
-        })
-}
-
 // Retain only status and bounded Retry-After metadata for HTTP failures.
 fn http_status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
@@ -139,6 +126,7 @@ impl StreamableHttpClient for reqwest::Client {
         let mut request_builder = self
             .get(uri.as_ref())
             .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+        let session_was_attached = session_id.is_some();
         if let Some(session_id) = session_id {
             request_builder = request_builder.header(HEADER_SESSION_ID, session_id.as_ref());
         }
@@ -152,6 +140,9 @@ impl StreamableHttpClient for reqwest::Client {
         let response = request_builder.send().await?;
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND && session_was_attached {
+            return Err(StreamableHttpError::SessionExpired);
         }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             && let Some(header) = response.headers().get(WWW_AUTHENTICATE)

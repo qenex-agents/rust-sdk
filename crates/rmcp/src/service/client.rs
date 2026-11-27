@@ -2,7 +2,12 @@
 #![expect(deprecated)]
 pub(super) mod cache;
 
-use std::{borrow::Cow, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use cache::CacheGeneration;
 pub use cache::{ClientCacheConfig, MAX_CLIENT_CACHE_TTL};
@@ -15,27 +20,54 @@ use crate::{
         CallToolResult, CancelTaskParams, CancelTaskRequest, CancelledNotification,
         CancelledNotificationParam, ClientConfig, ClientJsonRpcMessage, ClientNotification,
         ClientRequest, ClientResult, CompleteRequest, CompleteRequestParams, CompleteResult,
-        CompletionContext, CompletionInfo, DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest,
-        DiscoverRequestParams, DiscoverResult, ErrorData, GetExtensions, GetMeta, GetPromptRequest,
-        GetPromptRequestParams, GetPromptResponse, GetPromptResult, GetSkillRequest,
-        GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult, GetTaskParams,
-        GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
+        CompletionContext, CompletionInfo, DEFAULT_LIST_ALL_MAX_PAGES, DEFAULT_MRTR_MAX_ROUNDS,
+        DiscoverRequest, DiscoverRequestParams, DiscoverResult, ErrorData, GetExtensions, GetMeta,
+        GetPromptRequest, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        GetSkillRequest, GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult,
+        GetTaskParams, GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
         InitializedNotification, InputRequest, InputRequiredResult, InputResponses,
         JsonRpcResponse, ListPromptsRequest, ListPromptsResult, ListResourceTemplatesRequest,
         ListResourceTemplatesResult, ListResourcesRequest, ListResourcesResult, ListSkillsRequest,
-        ListSkillsRequestMethod, ListSkillsResult, ListToolsRequest, ListToolsResult,
-        NumberOrString, PaginatedRequestParams, ProgressNotification, ProgressNotificationParam,
-        ProtocolVersion, ReadResourceDirectoryRequest, ReadResourceDirectoryRequestMethod,
-        ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequest,
-        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Reference, RequestId,
-        RequestMetaObject, RootsListChangedNotification, ServerJsonRpcMessage, ServerNotification,
-        ServerPeerInfo, ServerRequest, ServerResult, SetLevelRequest, SetLevelRequestParams,
-        SubscribeRequest, SubscribeRequestParams, SubscriptionFilter, SubscriptionsListenRequest,
+        ListSkillsRequestMethod, ListSkillsResult, ListToolsRequest, ListToolsResult, MetaObject,
+        NumberOrString, PaginatedRequestParams, PaginatedResult, ProgressNotification,
+        ProgressNotificationParam, ProtocolVersion, ReadResourceDirectoryRequest,
+        ReadResourceDirectoryRequestMethod, ReadResourceDirectoryRequestParams,
+        ReadResourceDirectoryResult, ReadResourceRequest, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Reference, RequestId, RequestMetaObject,
+        RootsListChangedNotification, ServerJsonRpcMessage, ServerNotification, ServerPeerInfo,
+        ServerRequest, ServerResult, SetLevelRequest, SetLevelRequestParams, SubscribeRequest,
+        SubscribeRequestParams, SubscriptionFilter, SubscriptionsListenRequest,
         SubscriptionsListenRequestParams, SubscriptionsListenResult, UnsubscribeRequest,
         UnsubscribeRequestParams, UpdateTaskParams, UpdateTaskRequest,
     },
     transport::DynamicTransportError,
 };
+
+/// Recovers a `tools/call` reply that omits `content`, which the untagged
+/// [`ServerResult`] decodes as one of these other variants.
+fn contentless_call_tool_result(result: ServerResult) -> Option<CallToolResult> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct MetaOnly {
+        #[serde(rename = "_meta")]
+        meta: MetaObject,
+    }
+
+    let (result_type, meta) = match result {
+        ServerResult::EmptyResult(_) => (None, None),
+        ServerResult::TaskAckResult(ack) => (Some(ack.result_type), ack.meta),
+        ServerResult::CustomResult(custom) => {
+            let MetaOnly { meta } = serde_json::from_value(custom.0).ok()?;
+            (None, Some(meta))
+        }
+        _ => return None,
+    };
+    Some(CallToolResult {
+        result_type,
+        meta,
+        ..Default::default()
+    })
+}
 
 /// It represents the error that may occur when serving the client.
 ///
@@ -175,7 +207,8 @@ enum PreInitPing {
 /// Both success and error responses are checked here: a mismatched id on a
 /// success response is `ConflictInitResponseId`; on an error response (whose
 /// `id` is optional per spec) it is `UncorrelatedErrorResponse`. The caller
-/// never sees an uncorrelated response.
+/// never sees an uncorrelated response. During timeout fallback, replies to
+/// the abandoned discovery request are skipped while waiting for `initialize`.
 ///
 /// A server ping is answered only with `PreInitPing::Answer`. The discover
 /// wait, including Auto's timeout-bounded probe, leaves it unanswered:
@@ -187,15 +220,21 @@ async fn expect_response<T, S>(
     peer: Peer<RoleClient>,
     expected_id: &RequestId,
     pre_init_ping: PreInitPing,
+    timed_out_probe: Option<&RequestId>,
 ) -> Result<ServerResult, ClientInitializeError>
 where
     T: Transport<RoleClient> + 'static,
     S: Service<RoleClient>,
 {
+    let is_timed_out_probe =
+        |id: &RequestId| timed_out_probe.is_some_and(|probe| probe.matches_response_id(id));
     loop {
         let message = expect_next_message(transport, context).await?;
         match message {
             ServerJsonRpcMessage::Response(JsonRpcResponse { id, result, .. }) => {
+                if is_timed_out_probe(&id) {
+                    continue;
+                }
                 if !expected_id.matches_response_id(&id) {
                     return Err(ClientInitializeError::ConflictInitResponseId(
                         expected_id.clone(),
@@ -205,6 +244,9 @@ where
                 return Ok(result);
             }
             ServerJsonRpcMessage::Error(error) => {
+                if error.id.as_ref().is_some_and(is_timed_out_probe) {
+                    continue;
+                }
                 return Err(match &error.id {
                     Some(id) if expected_id.matches_response_id(id) => {
                         ClientInitializeError::JsonRpcError(error.error)
@@ -837,19 +879,19 @@ where
     T: Transport<RoleClient> + 'static,
 {
     let mut transport = transport.into_transport();
-    let id_provider = <Arc<AtomicU32RequestIdProvider>>::default();
-    let (peer, peer_rx) = Peer::new(id_provider.clone(), None);
+    let (peer, peer_rx) = Peer::new(Arc::<AtomicU32RequestIdProvider>::default(), None);
+    let mut last_discover_id = None;
     let client_info = service.get_info();
 
     match lifecycle {
         ClientLifecycleMode::Initialize => {
-            legacy_startup(&service, &mut transport, &id_provider, &peer, client_info).await?;
+            legacy_startup(&service, &mut transport, &peer, client_info, None).await?;
         }
         ClientLifecycleMode::Discover { preferred_versions } => {
             match discover_startup(
                 &service,
                 &mut transport,
-                &id_provider,
+                &mut last_discover_id,
                 &peer,
                 &client_info,
                 preferred_versions,
@@ -870,7 +912,7 @@ where
                 discover_startup(
                     &service,
                     &mut transport,
-                    &id_provider,
+                    &mut last_discover_id,
                     &peer,
                     &client_info,
                     preferred_versions,
@@ -885,8 +927,7 @@ where
                         legacy_info.protocol_version = version;
                     }
                     if let Err(fallback_error) =
-                        legacy_startup(&service, &mut transport, &id_provider, &peer, legacy_info)
-                            .await
+                        legacy_startup(&service, &mut transport, &peer, legacy_info, None).await
                     {
                         return Err(ClientInitializeError::LegacyFallbackFailed {
                             discover: discover_error,
@@ -900,8 +941,14 @@ where
                     if let Some(version) = legacy_version {
                         legacy_info.protocol_version = version;
                     }
-                    legacy_startup(&service, &mut transport, &id_provider, &peer, legacy_info)
-                        .await?;
+                    legacy_startup(
+                        &service,
+                        &mut transport,
+                        &peer,
+                        legacy_info,
+                        last_discover_id.as_ref(),
+                    )
+                    .await?;
                 }
             }
         }
@@ -954,15 +1001,15 @@ enum DiscoverOutcome {
 async fn legacy_startup<S, T>(
     service: &S,
     transport: &mut T,
-    id_provider: &Arc<AtomicU32RequestIdProvider>,
     peer: &Peer<RoleClient>,
     client_info: InitializeRequestParams,
+    timed_out_probe: Option<&RequestId>,
 ) -> Result<(), ClientInitializeError>
 where
     S: Service<RoleClient>,
     T: Transport<RoleClient> + 'static,
 {
-    let id = id_provider.next_request_id();
+    let id = peer.request_id_provider.next_request_id();
     let client_info_for_meta = client_info.clone();
     let init_request = InitializeRequest {
         method: Default::default(),
@@ -987,6 +1034,7 @@ where
         peer.clone(),
         &id,
         PreInitPing::Answer,
+        timed_out_probe,
     )
     .await?;
 
@@ -1022,7 +1070,7 @@ where
 async fn discover_startup<S, T>(
     service: &S,
     transport: &mut T,
-    id_provider: &Arc<AtomicU32RequestIdProvider>,
+    last_discover_id: &mut Option<RequestId>,
     peer: &Peer<RoleClient>,
     client_info: &InitializeRequestParams,
     preferred_versions: Vec<ProtocolVersion>,
@@ -1035,6 +1083,7 @@ where
         return Err(ClientInitializeError::NoPreferredProtocolVersion);
     }
 
+    let id_provider = &peer.request_id_provider;
     let mut attempted = Vec::new();
     let mut candidate = preferred_versions[0].clone();
     loop {
@@ -1048,6 +1097,7 @@ where
         let mut discover = DiscoverRequest::new(DiscoverRequestParams {});
         discover.extensions.insert(meta);
         let id = id_provider.next_request_id();
+        *last_discover_id = Some(id.clone());
         transport
             .send(ClientJsonRpcMessage::request(
                 ClientRequest::DiscoverRequest(discover),
@@ -1065,6 +1115,7 @@ where
             peer.clone(),
             &id,
             PreInitPing::Ignore,
+            None,
         )
         .await
         {
@@ -1490,7 +1541,9 @@ impl Peer<RoleClient> {
             }
             // SEP-2663 Tasks extension: the server materialized a task.
             ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
-            _ => Err(ServiceError::UnexpectedResponse),
+            other => contentless_call_tool_result(other)
+                .map(CallToolResponse::Complete)
+                .ok_or(ServiceError::UnexpectedResponse),
         }
     }
 
@@ -1717,7 +1770,17 @@ impl Peer<RoleClient> {
         )]
         peer_req unsubscribe UnsubscribeRequest(UnsubscribeRequestParams)
     );
-    method!(peer_req call_tool CallToolRequest(CallToolRequestParams) => CallToolResult);
+
+    /// Send one `tools/call` request, treating MRTR and task replies as unexpected.
+    pub async fn call_tool(
+        &self,
+        params: CallToolRequestParams,
+    ) -> Result<CallToolResult, ServiceError> {
+        match self.call_tool_once(params).await? {
+            CallToolResponse::Complete(result) => Ok(result),
+            _ => Err(ServiceError::UnexpectedResponse),
+        }
+    }
 
     pub async fn list_prompts(
         &self,
@@ -1940,100 +2003,223 @@ impl Peer<RoleClient> {
     method!(peer_not notify_roots_list_changed RootsListChangedNotification);
 }
 
+/// Every item from a paginated list, with a cache hint covering all of its pages.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct MergedList<T> {
+    pub items: Vec<T>,
+    /// Milliseconds until the earliest page expires, or `None` if any page omitted `ttlMs`.
+    pub ttl_ms: Option<u64>,
+    /// `Private` if any page is private, otherwise `None` if any page omitted `cacheScope`.
+    pub cache_scope: Option<CacheScope>,
+}
+
+/// Follows `nextCursor` from the first page to the last and merges the pages.
+/// Walk every page of a paginated list, up to `max_pages`.
+///
+/// The spec forbids interpreting a cursor value (an empty string is a valid
+/// cursor), so only an absent `nextCursor` ends the walk. A peer that keeps
+/// returning one therefore needs a page cap, like the MRTR round cap.
+///
+/// `max_pages` bounds the pages this walk may read, so `0` reads nothing and
+/// fails before the first request is sent.
+async fn list_all_pages<P, Fut>(
+    mut list_page: impl FnMut(Option<PaginatedRequestParams>) -> Fut,
+    max_pages: usize,
+) -> Result<MergedList<P::Item>, ServiceError>
+where
+    P: PaginatedResult,
+    Fut: Future<Output = Result<P, ServiceError>>,
+{
+    let params = |cursor| Some(PaginatedRequestParams { meta: None, cursor });
+    let expiry = |ttl_ms: Option<u64>| {
+        ttl_ms.and_then(|ttl_ms| Instant::now().checked_add(Duration::from_millis(ttl_ms)))
+    };
+
+    let mut pages_read = 0;
+    let mut next = || {
+        pages_read += 1;
+        if pages_read > max_pages {
+            return Err(ServiceError::ListPaginationExceeded { max_pages });
+        }
+        Ok(())
+    };
+
+    next()?;
+    let page = list_page(params(None)).await?;
+    let mut expires_at = expiry(page.ttl_ms());
+    let mut cache_scope = page.cache_scope();
+    let (mut items, mut cursor) = page.into_page();
+    while cursor.is_some() {
+        next()?;
+        let page = list_page(params(cursor)).await?;
+        expires_at = expires_at
+            .zip(expiry(page.ttl_ms()))
+            .map(|(merged, page)| merged.min(page));
+        cache_scope = match (cache_scope, page.cache_scope()) {
+            (Some(CacheScope::Private), _) | (_, Some(CacheScope::Private)) => {
+                Some(CacheScope::Private)
+            }
+            (Some(CacheScope::Public), Some(CacheScope::Public)) => Some(CacheScope::Public),
+            _ => None,
+        };
+        let (page_items, next_cursor) = page.into_page();
+        items.extend(page_items);
+        cursor = next_cursor;
+    }
+
+    let ttl_ms = expires_at.map(|expires_at| {
+        let remaining = expires_at.saturating_duration_since(Instant::now());
+        u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
+    });
+    Ok(MergedList {
+        items,
+        ttl_ms,
+        cache_scope,
+    })
+}
+
 impl Peer<RoleClient> {
-    /// A wrapper method for [`Peer<RoleClient>::list_tools`].
-    ///
-    /// This function will call [`Peer<RoleClient>::list_tools`] multiple times until all tools are listed.
+    /// Like [`Peer::list_all_tools`], but returns the merged cache hint and
+    /// fails with [`ServiceError::ListPaginationExceeded`] after `max_pages`
+    /// pages instead of following a peer that never stops returning a cursor.
+    /// A `max_pages` of `0` reads nothing and fails before sending a request.
+    pub async fn list_all_tools_with_max_pages(
+        &self,
+        max_pages: usize,
+    ) -> Result<MergedList<crate::model::Tool>, ServiceError> {
+        list_all_pages(|params| self.list_tools(params), max_pages).await
+    }
+
+    /// Like [`Peer::list_all_prompts`], but returns the merged cache hint and
+    /// fails with [`ServiceError::ListPaginationExceeded`] after `max_pages`
+    /// pages instead of following a peer that never stops returning a cursor.
+    /// A `max_pages` of `0` reads nothing and fails before sending a request.
+    pub async fn list_all_prompts_with_max_pages(
+        &self,
+        max_pages: usize,
+    ) -> Result<MergedList<crate::model::Prompt>, ServiceError> {
+        list_all_pages(|params| self.list_prompts(params), max_pages).await
+    }
+
+    /// Like [`Peer::list_all_resources`], but returns the merged cache hint and
+    /// fails with [`ServiceError::ListPaginationExceeded`] after `max_pages`
+    /// pages instead of following a peer that never stops returning a cursor.
+    /// A `max_pages` of `0` reads nothing and fails before sending a request.
+    pub async fn list_all_resources_with_max_pages(
+        &self,
+        max_pages: usize,
+    ) -> Result<MergedList<crate::model::Resource>, ServiceError> {
+        list_all_pages(|params| self.list_resources(params), max_pages).await
+    }
+
+    /// Like [`Peer::list_all_skills`], but returns the merged cache hint and
+    /// fails with [`ServiceError::ListPaginationExceeded`] after `max_pages`
+    /// pages instead of following a peer that never stops returning a cursor.
+    /// A `max_pages` of `0` reads nothing and fails before sending a request.
+    pub async fn list_all_skills_with_max_pages(
+        &self,
+        max_pages: usize,
+    ) -> Result<MergedList<crate::model::Skill>, ServiceError> {
+        list_all_pages(|params| self.list_skills(params), max_pages).await
+    }
+
+    /// Like [`Peer::list_all_resource_templates`], but returns the merged cache
+    /// hint and fails with [`ServiceError::ListPaginationExceeded`] after
+    /// `max_pages` pages instead of following a peer that never stops returning
+    /// a cursor.
+    /// A `max_pages` of `0` reads nothing and fails before sending a request.
+    pub async fn list_all_resource_templates_with_max_pages(
+        &self,
+        max_pages: usize,
+    ) -> Result<MergedList<crate::model::ResourceTemplate>, ServiceError> {
+        list_all_pages(|params| self.list_resource_templates(params), max_pages).await
+    }
+
+    /// Calls [`Peer<RoleClient>::list_tools`] until every page is listed, or until
+    /// [`DEFAULT_LIST_ALL_MAX_PAGES`] pages have been read.
     pub async fn list_all_tools(&self) -> Result<Vec<crate::model::Tool>, ServiceError> {
-        let mut tools = Vec::new();
-        let mut cursor = None;
-        loop {
-            let result = self
-                .list_tools(Some(PaginatedRequestParams { meta: None, cursor }))
-                .await?;
-            tools.extend(result.tools);
-            cursor = result.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
-        Ok(tools)
+        Ok(self.list_all_tools_with_cache_hint().await?.items)
     }
 
-    /// A wrapper method for [`Peer<RoleClient>::list_prompts`].
-    ///
-    /// This function will call [`Peer<RoleClient>::list_prompts`] multiple times until all prompts are listed.
+    /// Like [`Peer<RoleClient>::list_all_tools`], with a cache hint for the merged list.
+    pub async fn list_all_tools_with_cache_hint(
+        &self,
+    ) -> Result<MergedList<crate::model::Tool>, ServiceError> {
+        list_all_pages(|params| self.list_tools(params), DEFAULT_LIST_ALL_MAX_PAGES).await
+    }
+
+    /// Calls [`Peer<RoleClient>::list_prompts`] until every page is listed, or until
+    /// [`DEFAULT_LIST_ALL_MAX_PAGES`] pages have been read.
     pub async fn list_all_prompts(&self) -> Result<Vec<crate::model::Prompt>, ServiceError> {
-        let mut prompts = Vec::new();
-        let mut cursor = None;
-        loop {
-            let result = self
-                .list_prompts(Some(PaginatedRequestParams { meta: None, cursor }))
-                .await?;
-            prompts.extend(result.prompts);
-            cursor = result.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
-        Ok(prompts)
+        Ok(self.list_all_prompts_with_cache_hint().await?.items)
     }
 
-    /// A wrapper method for [`Peer<RoleClient>::list_resources`].
-    ///
-    /// This function will call [`Peer<RoleClient>::list_resources`] multiple times until all resources are listed.
+    /// Like [`Peer<RoleClient>::list_all_prompts`], with a cache hint for the merged list.
+    pub async fn list_all_prompts_with_cache_hint(
+        &self,
+    ) -> Result<MergedList<crate::model::Prompt>, ServiceError> {
+        list_all_pages(
+            |params| self.list_prompts(params),
+            DEFAULT_LIST_ALL_MAX_PAGES,
+        )
+        .await
+    }
+
+    /// Calls [`Peer<RoleClient>::list_resources`] until every page is listed, or until
+    /// [`DEFAULT_LIST_ALL_MAX_PAGES`] pages have been read.
     pub async fn list_all_resources(&self) -> Result<Vec<crate::model::Resource>, ServiceError> {
-        let mut resources = Vec::new();
-        let mut cursor = None;
-        loop {
-            let result = self
-                .list_resources(Some(PaginatedRequestParams { meta: None, cursor }))
-                .await?;
-            resources.extend(result.resources);
-            cursor = result.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
-        Ok(resources)
+        Ok(self.list_all_resources_with_cache_hint().await?.items)
     }
 
-    /// Call [`Peer<RoleClient>::list_skills`] until every page is listed.
+    /// Like [`Peer<RoleClient>::list_all_resources`], with a cache hint for the merged list.
+    pub async fn list_all_resources_with_cache_hint(
+        &self,
+    ) -> Result<MergedList<crate::model::Resource>, ServiceError> {
+        list_all_pages(
+            |params| self.list_resources(params),
+            DEFAULT_LIST_ALL_MAX_PAGES,
+        )
+        .await
+    }
+
+    /// Calls [`Peer<RoleClient>::list_skills`] until every page is listed, or until
+    /// [`DEFAULT_LIST_ALL_MAX_PAGES`] pages have been read.
     pub async fn list_all_skills(&self) -> Result<Vec<crate::model::Skill>, ServiceError> {
-        let mut skills = Vec::new();
-        let mut cursor = None;
-        loop {
-            let result = self
-                .list_skills(Some(PaginatedRequestParams { meta: None, cursor }))
-                .await?;
-            skills.extend(result.skills);
-            cursor = result.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
-        Ok(skills)
+        Ok(self.list_all_skills_with_cache_hint().await?.items)
     }
 
-    /// A wrapper method for [`Peer<RoleClient>::list_resource_templates`].
-    ///
-    /// This function will call [`Peer<RoleClient>::list_resource_templates`] multiple times until all resource templates are listed.
+    /// Like [`Peer<RoleClient>::list_all_skills`], with a cache hint for the merged list.
+    pub async fn list_all_skills_with_cache_hint(
+        &self,
+    ) -> Result<MergedList<crate::model::Skill>, ServiceError> {
+        list_all_pages(
+            |params| self.list_skills(params),
+            DEFAULT_LIST_ALL_MAX_PAGES,
+        )
+        .await
+    }
+
+    /// Calls [`Peer<RoleClient>::list_resource_templates`] until every page is listed,
+    /// or until [`DEFAULT_LIST_ALL_MAX_PAGES`] pages have been read.
     pub async fn list_all_resource_templates(
         &self,
     ) -> Result<Vec<crate::model::ResourceTemplate>, ServiceError> {
-        let mut resource_templates = Vec::new();
-        let mut cursor = None;
-        loop {
-            let result = self
-                .list_resource_templates(Some(PaginatedRequestParams { meta: None, cursor }))
-                .await?;
-            resource_templates.extend(result.resource_templates);
-            cursor = result.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
-        Ok(resource_templates)
+        Ok(self
+            .list_all_resource_templates_with_cache_hint()
+            .await?
+            .items)
+    }
+
+    /// Like [`Peer<RoleClient>::list_all_resource_templates`], with a cache hint for the merged list.
+    pub async fn list_all_resource_templates_with_cache_hint(
+        &self,
+    ) -> Result<MergedList<crate::model::ResourceTemplate>, ServiceError> {
+        list_all_pages(
+            |params| self.list_resource_templates(params),
+            DEFAULT_LIST_ALL_MAX_PAGES,
+        )
+        .await
     }
 
     /// Convenient method to get completion suggestions for a prompt argument
@@ -2752,7 +2938,50 @@ mod tests {
         )
         .await;
 
-        assert_eq!(peer.list_tools(params).await.unwrap(), expected);
+        let served = peer.list_tools(params).await.unwrap();
+        assert_eq!(
+            ListToolsResult {
+                ttl_ms: expected.ttl_ms,
+                ..served
+            },
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_page_reports_the_time_left_until_expiry() {
+        let peer = disconnected_peer();
+        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
+        peer.cache_response(
+            key,
+            ServerResult::ListToolsResult(tools_result(Some(5_000), Some(CacheScope::Public))),
+            Some(5_000),
+            Some(CacheScope::Public),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let ttl_ms = peer.list_tools(None).await.unwrap().ttl_ms.unwrap();
+        assert!(ttl_ms <= 4_980, "ttl_ms = {ttl_ms}");
+    }
+
+    #[tokio::test]
+    async fn cached_page_without_ttl_stays_without_ttl() {
+        let peer = disconnected_peer();
+        peer.set_response_cache_config(
+            ClientCacheConfig::default().with_default_ttl(Duration::from_secs(5)),
+        )
+        .await;
+        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
+        peer.cache_response(
+            key,
+            ServerResult::ListToolsResult(tools_result(None, Some(CacheScope::Public))),
+            None,
+            Some(CacheScope::Public),
+        )
+        .await;
+
+        assert_eq!(peer.list_tools(None).await.unwrap().ttl_ms, None);
     }
 
     #[tokio::test]
@@ -2847,7 +3076,13 @@ mod tests {
         .await;
         tokio::time::sleep(Duration::from_millis(5)).await;
 
-        assert_eq!(peer.list_tools(params).await.unwrap(), expected);
+        assert_eq!(
+            peer.list_tools(params).await.unwrap(),
+            ListToolsResult {
+                ttl_ms: Some(0),
+                ..expected
+            }
+        );
     }
 
     #[tokio::test]
@@ -2867,7 +3102,179 @@ mod tests {
         )
         .await;
 
-        assert_eq!(peer.discover(meta).await.unwrap(), expected);
+        let served = peer.discover(meta).await.unwrap();
+        assert_eq!(
+            DiscoverResult {
+                ttl_ms: expected.ttl_ms,
+                ..served
+            },
+            expected
+        );
+    }
+
+    /// Caches a chain of tool pages, linked by cursors `page-1`, `page-2`, ...
+    async fn cache_tool_pages(
+        peer: &Peer<RoleClient>,
+        pages: &[(Option<u64>, Option<CacheScope>)],
+    ) {
+        for (index, &(ttl_ms, cache_scope)) in pages.iter().enumerate() {
+            let cursor = (index > 0).then(|| format!("page-{index}"));
+            let params = Some(PaginatedRequestParams { meta: None, cursor });
+            let mut page = tools_result(ttl_ms, cache_scope);
+            page.tools = vec![crate::model::Tool::new(
+                format!("tool-{index}"),
+                "",
+                Arc::new(Default::default()),
+            )];
+            page.next_cursor = (index + 1 < pages.len()).then(|| format!("page-{}", index + 1));
+            peer.cache_response(
+                list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &params),
+                ServerResult::ListToolsResult(page),
+                ttl_ms.or(Some(5_000)),
+                cache_scope,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn merged_list_collects_items_from_every_page() {
+        let peer = disconnected_peer();
+        let hint = (Some(5_000), Some(CacheScope::Public));
+        cache_tool_pages(&peer, &[hint, hint, hint]).await;
+
+        let names: Vec<_> = peer
+            .list_all_tools_with_cache_hint()
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, ["tool-0", "tool-1", "tool-2"]);
+    }
+
+    #[tokio::test]
+    async fn merged_ttl_is_the_earliest_page_expiry() {
+        let peer = disconnected_peer();
+        let public = Some(CacheScope::Public);
+        cache_tool_pages(&peer, &[(Some(5_000), public), (Some(1_000), public)]).await;
+
+        let ttl_ms = peer
+            .list_all_tools_with_cache_hint()
+            .await
+            .unwrap()
+            .ttl_ms
+            .unwrap();
+        assert!((900..=1_000).contains(&ttl_ms), "ttl_ms = {ttl_ms}");
+    }
+
+    #[tokio::test]
+    async fn merged_ttl_is_absent_when_any_page_omits_it() {
+        let peer = disconnected_peer();
+        let public = Some(CacheScope::Public);
+        cache_tool_pages(&peer, &[(Some(5_000), public), (None, public)]).await;
+
+        let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
+        assert_eq!(merged.ttl_ms, None);
+    }
+
+    #[tokio::test]
+    async fn merged_scope_is_public_when_every_page_is_public() {
+        let peer = disconnected_peer();
+        let hint = (Some(5_000), Some(CacheScope::Public));
+        cache_tool_pages(&peer, &[hint, hint]).await;
+
+        let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
+        assert_eq!(merged.cache_scope, Some(CacheScope::Public));
+    }
+
+    #[tokio::test]
+    async fn merged_scope_is_private_when_any_page_is_private() {
+        let peer = disconnected_peer();
+        cache_tool_pages(
+            &peer,
+            &[
+                (Some(5_000), Some(CacheScope::Public)),
+                (Some(5_000), Some(CacheScope::Private)),
+            ],
+        )
+        .await;
+
+        let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
+        assert_eq!(merged.cache_scope, Some(CacheScope::Private));
+    }
+
+    #[tokio::test]
+    async fn custom_page_cap_keeps_the_cache_hint() {
+        let peer = disconnected_peer();
+        let hint = (Some(5_000), Some(CacheScope::Private));
+        cache_tool_pages(&peer, &[hint, hint]).await;
+
+        let merged = peer.list_all_tools_with_max_pages(8).await.unwrap();
+        assert_eq!(merged.items.len(), 2);
+        assert_eq!(merged.cache_scope, Some(CacheScope::Private));
+        assert!(merged.ttl_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn custom_page_cap_still_stops_the_walk() {
+        let peer = disconnected_peer();
+        let hint = (Some(5_000), Some(CacheScope::Public));
+        cache_tool_pages(&peer, &[hint, hint, hint]).await;
+
+        let result = peer.list_all_tools_with_max_pages(2).await;
+        assert!(
+            matches!(
+                result,
+                Err(ServiceError::ListPaginationExceeded { max_pages: 2 })
+            ),
+            "expected the cap, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_page_cap_reads_nothing() {
+        // A disconnected peer fails any request with TransportClosed, so seeing
+        // the cap means the walk returned before it sent one.
+        let peer = disconnected_peer();
+
+        let result = peer.list_all_tools_with_max_pages(0).await;
+        assert!(
+            matches!(
+                result,
+                Err(ServiceError::ListPaginationExceeded { max_pages: 0 })
+            ),
+            "expected the zero cap, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merged_scope_is_private_when_another_page_omits_it() {
+        for scopes in [
+            [Some(CacheScope::Private), None],
+            [None, Some(CacheScope::Private)],
+        ] {
+            let peer = disconnected_peer();
+            let pages = scopes.map(|scope| (Some(5_000), scope));
+            cache_tool_pages(&peer, &pages).await;
+
+            let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
+            assert_eq!(merged.cache_scope, Some(CacheScope::Private), "{scopes:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn merged_scope_is_absent_when_any_page_omits_it() {
+        let peer = disconnected_peer();
+        cache_tool_pages(
+            &peer,
+            &[(Some(5_000), Some(CacheScope::Public)), (Some(5_000), None)],
+        )
+        .await;
+
+        let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
+        assert_eq!(merged.cache_scope, None);
     }
 }
 
@@ -2938,5 +3345,118 @@ mod sep2260_association_tests {
     fn legacy_protocol_accepts_even_unassociated() {
         let info = server_info(ProtocolVersion::V_2025_11_25);
         assert!(enforce(&info, PeerRequestAssociation::Unassociated).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod list_page_cap_tests {
+    use super::*;
+    use crate::model::Cursor;
+
+    struct Page {
+        cursor: Option<Cursor>,
+    }
+
+    impl PaginatedResult for Page {
+        type Item = u8;
+
+        fn ttl_ms(&self) -> Option<u64> {
+            None
+        }
+
+        fn cache_scope(&self) -> Option<CacheScope> {
+            None
+        }
+
+        fn into_page(self) -> (Vec<u8>, Option<Cursor>) {
+            (vec![1], self.cursor)
+        }
+    }
+
+    #[tokio::test]
+    async fn none_cursor_ends_the_walk() {
+        let pages = std::cell::Cell::new(0usize);
+        let result = list_all_pages(
+            |params| {
+                pages.set(pages.get() + 1);
+                let first = params.and_then(|params| params.cursor).is_none();
+                async move {
+                    Ok(Page {
+                        cursor: if first {
+                            Some("next".to_string())
+                        } else {
+                            None
+                        },
+                    })
+                }
+            },
+            10,
+        )
+        .await
+        .expect("a terminating walk must succeed");
+        assert_eq!(result.items, vec![1, 1]);
+        assert_eq!(pages.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn endless_cursor_is_capped() {
+        let result = list_all_pages(
+            |_cursor| async {
+                Ok::<_, ServiceError>(Page {
+                    cursor: Some("again".to_string()),
+                })
+            },
+            3,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(ServiceError::ListPaginationExceeded { max_pages: 3 })
+            ),
+            "expected the cap, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_string_cursor_is_not_the_end() {
+        // The spec explicitly allows "" as a cursor, so it must keep the walk
+        // going — the cap is the only thing that stops it.
+        let result = list_all_pages(
+            |_cursor| async {
+                Ok::<_, ServiceError>(Page {
+                    cursor: Some(String::new()),
+                })
+            },
+            2,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(ServiceError::ListPaginationExceeded { max_pages: 2 })
+            ),
+            "empty cursor must not terminate the walk, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_page_may_arrive_at_the_limit() {
+        let pages = std::cell::Cell::new(0usize);
+        let result = list_all_pages(
+            |_cursor| {
+                pages.set(pages.get() + 1);
+                let last = pages.get() == 2;
+                async move {
+                    Ok::<_, ServiceError>(Page {
+                        cursor: if last { None } else { Some("p2".to_string()) },
+                    })
+                }
+            },
+            2,
+        )
+        .await
+        .expect("finishing exactly on the last allowed page must succeed");
+        assert_eq!(result.items.len(), 2);
     }
 }
